@@ -23,7 +23,7 @@
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "viem": "2.46.3",
-    "wagmi": "3.5.0"
+    "wagmi": "2.18.0"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.25.6",
