@@ -22,7 +22,7 @@ export const privyWagmiConfig = createConfig({
 });
 
 export const privyConfig: PrivyClientConfig = {
-  loginMethods: ['email', 'google', 'apple'],
+  loginMethods: ['email', 'google'],
   appearance: {
     theme: 'light',
     accentColor: '#3f5e8c',

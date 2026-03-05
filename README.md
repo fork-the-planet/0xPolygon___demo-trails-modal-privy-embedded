@@ -27,6 +27,11 @@ Optional:
 
 If keys are missing, the app still runs but quoting and execution stay unavailable.
 
+For Google login in Privy:
+- Enable `Google` as a login method in your Privy app dashboard.
+- Ensure your deployed origin and local dev origin (`http://localhost:4444`) are both allowed in Privy.
+- Ensure your Google provider is fully configured in Privy (OAuth client setup complete).
+
 ## Dev-test loop
 
 ```bash

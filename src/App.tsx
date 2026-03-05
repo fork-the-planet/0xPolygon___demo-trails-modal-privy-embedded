@@ -1485,7 +1485,44 @@ function Dashboard({
     }
   }, [deliveryPhase]);
 
-  const hasSuccessfulExecution = deliveryPhase === 'completed' && Boolean(executeResult);
+  useEffect(() => {
+    if (executionStates.length === 0) {
+      return;
+    }
+
+    const allConfirmed = executionStates.every((state) => state.state === 'confirmed');
+    if (allConfirmed) {
+      setDeliveryPhase('completed');
+
+      if (!executeResult) {
+        const originState = executionStates[0];
+        const destinationState = executionStates[executionStates.length - 1];
+        setExecuteResult({
+          originTxHash: originState?.transactionHash ?? null,
+          originExplorerUrl: originState?.explorerUrl ?? null,
+          destinationTxHash: destinationState?.transactionHash ?? null,
+          destinationExplorerUrl: destinationState?.explorerUrl ?? null
+        });
+      }
+
+      if (isExecutingTrail) {
+        setIsExecutingTrail(false);
+      }
+      return;
+    }
+
+    const hasFailure = executionStates.some(
+      (state) => state.state === 'failed' || state.state === 'aborted'
+    );
+    if (hasFailure) {
+      setDeliveryPhase('failed');
+      if (isExecutingTrail) {
+        setIsExecutingTrail(false);
+      }
+    }
+  }, [executeResult, executionStates, isExecutingTrail]);
+
+  const hasSuccessfulExecution = deliveryPhase === 'completed' && !isExecutingTrail;
 
   const handleGenerateAnotherQuote = () => {
     setIsExecutionFocused(false);
