@@ -237,9 +237,52 @@ function IconSelect({
   disabled?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(false);
+  const [brokenIconUrls, setBrokenIconUrls] = useState<Record<string, true>>({});
   const rootRef = useRef<HTMLDivElement | null>(null);
   const selectedOption = options.find((option) => option.value === value) ?? options[0] ?? null;
   const isDisabled = disabled || options.length === 0;
+
+  const markIconAsBroken = useCallback((iconUrl?: string) => {
+    if (!iconUrl) {
+      return;
+    }
+    setBrokenIconUrls((current) => (current[iconUrl] ? current : { ...current, [iconUrl]: true }));
+  }, []);
+
+  const renderOptionIcon = useCallback(
+    (option: IconOption) => {
+      const iconUrl = option.iconUrl;
+      const isBroken = !iconUrl || Boolean(brokenIconUrls[iconUrl]);
+      const fallbackLetter = option.label.trim().charAt(0).toUpperCase() || '?';
+
+      if (isBroken) {
+        return (
+          <span className="icon-select-icon icon-select-icon-fallback" aria-hidden="true">
+            {fallbackLetter}
+          </span>
+        );
+      }
+
+      return (
+        <img
+          src={iconUrl}
+          alt=""
+          className="icon-select-icon"
+          onError={(event) => {
+            const target = event.currentTarget;
+            const currentSrc = target.currentSrc || target.src || iconUrl;
+            if (!target.dataset.fallbackApplied && currentSrc.endsWith('.webp')) {
+              target.dataset.fallbackApplied = 'true';
+              target.src = currentSrc.replace(/\.webp($|\?)/, '.png$1');
+              return;
+            }
+            markIconAsBroken(iconUrl);
+          }}
+        />
+      );
+    },
+    [brokenIconUrls, markIconAsBroken]
+  );
 
   useEffect(() => {
     if (!isOpen) {
@@ -288,18 +331,7 @@ function IconSelect({
         }}
       >
         <span className="icon-select-value">
-          {selectedOption?.iconUrl ? (
-            <img
-              src={selectedOption.iconUrl}
-              alt=""
-              className="icon-select-icon"
-              onError={(event) => {
-                event.currentTarget.style.visibility = 'hidden';
-              }}
-            />
-          ) : (
-            <span className="icon-select-icon icon-select-icon-fallback" aria-hidden="true" />
-          )}
+          {selectedOption ? renderOptionIcon(selectedOption) : null}
           <span className="icon-select-label">{selectedOption?.label ?? 'please wait'}</span>
         </span>
         <span className="icon-select-chevron" aria-hidden="true">
@@ -327,18 +359,7 @@ function IconSelect({
                   setIsOpen(false);
                 }}
               >
-                {option.iconUrl ? (
-                  <img
-                    src={option.iconUrl}
-                    alt=""
-                    className="icon-select-icon"
-                    onError={(event) => {
-                      event.currentTarget.style.visibility = 'hidden';
-                    }}
-                  />
-                ) : (
-                  <span className="icon-select-icon icon-select-icon-fallback" aria-hidden="true" />
-                )}
+                {renderOptionIcon(option)}
                 <span className="icon-select-label">{option.label}</span>
               </button>
             </li>
@@ -457,6 +478,7 @@ function Dashboard({
   const [executeError, setExecuteError] = useState<string | null>(null);
   const [executeResult, setExecuteResult] = useState<ExecuteResultState | null>(null);
   const [isExecutingTrail, setIsExecutingTrail] = useState(false);
+  const [isExecutionFocused, setIsExecutionFocused] = useState(false);
   const [executionStates, setExecutionStates] = useState<TrailsTransactionState[]>([]);
   const [deliveryPhase, setDeliveryPhase] = useState<DeliveryPhase>('idle');
   const [copyToast, setCopyToast] = useState<string | null>(null);
@@ -520,6 +542,7 @@ function Dashboard({
   const isInputsLocked = !isLoggedIn;
   const showPrimaryConnectCta = Boolean(walletEnabled && !isLoggedIn);
   const showHeaderActions = Boolean((isConnected && address) || walletEnabled);
+  const showExecutionFocus = isExecutionFocused || isExecutingTrail;
 
   const draftInputKey = useMemo(
     () =>
@@ -924,6 +947,7 @@ function Dashboard({
     setExecuteResult(null);
     setExecuteError(null);
     setIsExecutingTrail(false);
+    setIsExecutionFocused(false);
     setExecutionStates([]);
     setDeliveryPhase('idle');
     setPendingQuoteVisualPayloadKey(null);
@@ -1144,6 +1168,7 @@ function Dashboard({
       setPendingQuoteVisualPayloadKey(payloadKey);
       setExecuteResult(null);
       setExecuteError(null);
+      setIsExecutionFocused(false);
       setExecutionStates([]);
       setDeliveryPhase('idle');
       setQuoteRequest(autoQuotePayload);
@@ -1277,6 +1302,7 @@ function Dashboard({
     setPendingQuoteVisualPayloadKey(payloadKey);
     setExecuteResult(null);
     setExecuteError(null);
+    setIsExecutionFocused(false);
     setExecutionStates([]);
     setDeliveryPhase('idle');
     const nextRequest = { amountAtomic, inputKey: draftInputKey };
@@ -1459,6 +1485,21 @@ function Dashboard({
     }
   }, [deliveryPhase]);
 
+  const hasSuccessfulExecution = deliveryPhase === 'completed' && Boolean(executeResult);
+
+  const handleGenerateAnotherQuote = () => {
+    setIsExecutionFocused(false);
+    setHasPrimedQuoteFlow(false);
+    setQuoteRequest(null);
+    quoteRequestRef.current = null;
+    setLastResolvedQuote(null);
+    setPendingQuoteVisualPayloadKey(null);
+    setExecuteResult(null);
+    setExecuteError(null);
+    setExecutionStates([]);
+    setDeliveryPhase('idle');
+  };
+
   const handleExecuteTrail = async () => {
     if (!canExecuteTrail || !sendQuote) {
       return;
@@ -1467,6 +1508,7 @@ function Dashboard({
     setExecuteError(null);
     setExecutionStates([]);
     setDeliveryPhase('starting');
+    setIsExecutionFocused(true);
     setIsExecutingTrail(true);
 
     try {
@@ -1474,6 +1516,7 @@ function Dashboard({
       if (!result) {
         setExecuteError('No execution result returned.');
         setDeliveryPhase('failed');
+        setIsExecutionFocused(false);
         return;
       }
 
@@ -1488,6 +1531,7 @@ function Dashboard({
     } catch (executeUnknownError) {
       setExecuteError(toErrorMessage(executeUnknownError));
       setDeliveryPhase('failed');
+      setIsExecutionFocused(false);
     } finally {
       setIsExecutingTrail(false);
     }
@@ -1540,8 +1584,13 @@ function Dashboard({
           </section>
         ) : null}
 
-        <section className={`layout-grid${hasPrimedQuoteFlow ? '' : ' layout-grid-initial'}`}>
-          <article className="column column-primary">
+        <section
+          className={`layout-grid${hasPrimedQuoteFlow ? '' : ' layout-grid-initial'}${
+            showExecutionFocus ? ' layout-grid-executing' : ''
+          }`}
+        >
+          {!showExecutionFocus ? (
+            <article className="column column-primary">
             {showPrimaryConnectCta ? (
               <section className="primary-connect-row" aria-label="Connect with Privy">
                 <button
@@ -1713,7 +1762,8 @@ function Dashboard({
             ) : null}
 
             {error ? <p className="error">{error}</p> : null}
-          </article>
+            </article>
+          ) : null}
 
           <article className="column quote-column">
             {isLoggedIn && (isQuoteStale || isInitialQuoteLoading) ? (
@@ -1799,15 +1849,17 @@ function Dashboard({
             <div className="checkout-row">
               {quote ? (
                 <>
-                  <button
-                    type="button"
-                    className="cta cta-secondary"
-                    onClick={handleExecuteTrail}
-                    disabled={!canExecuteTrail}
-                  >
-                    {isExecutingTrail ? 'Executing...' : 'Execute Trail'}
-                  </button>
-                  {executeUnavailableReason ? (
+                  {!hasSuccessfulExecution ? (
+                    <button
+                      type="button"
+                      className="cta cta-secondary"
+                      onClick={handleExecuteTrail}
+                      disabled={!canExecuteTrail}
+                    >
+                      {isExecutingTrail ? 'Executing...' : 'Execute Trail'}
+                    </button>
+                  ) : null}
+                  {!hasSuccessfulExecution && executeUnavailableReason ? (
                     <p className="checkout-note">{executeUnavailableReason}</p>
                   ) : null}
                   {executionStops.length > 0 ? (
@@ -1887,6 +1939,15 @@ function Dashboard({
                         </p>
                       ) : null}
                     </div>
+                  ) : null}
+                  {hasSuccessfulExecution ? (
+                    <button
+                      type="button"
+                      className="cta cta-secondary execution-reset-button"
+                      onClick={handleGenerateAnotherQuote}
+                    >
+                      Generate another Quote
+                    </button>
                   ) : null}
                 </>
               ) : null}
