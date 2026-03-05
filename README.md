@@ -1,6 +1,6 @@
 # Trails x Privy Embedded
 
-This demo shows how to use Privy embedded wallets together with Trails for a smooth cross-chain flow. Users connect through Privy, see available assets, request a quote, and continue in the Trails modal to execute the route, all in a minimal interface designed for desktop and mobile.
+This demo shows a dedicated headless Trails SDK flow with Privy embedded wallets. Users connect through Privy, select available assets, request a quote, and execute the route directly in this app.
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ Optional:
 - `VITE_DEFAULT_CHAIN_ID`
 - `VITE_TRAILS_API_URL` (defaults to `https://trails-api.sequence.app`)
 
-If keys are missing, the app still runs but quote + Trails modal stay unavailable.
+If keys are missing, the app still runs but quoting and execution stay unavailable.
 
 ## Dev-test loop
 

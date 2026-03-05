@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePrivy, useWallets } from '@privy-io/react-auth';
 import { useSetActiveWallet } from '@privy-io/wagmi';
 import { useAccount, useWalletClient } from 'wagmi';
@@ -11,9 +11,9 @@ import {
   useTokenBalances,
   type Chain as TrailsChain,
   type Quote as TrailsQuote,
+  type TransactionState as TrailsTransactionState,
   type Token as TrailsToken
 } from '0xtrails';
-import { TrailsWidget, type TrailsWidgetRef } from '0xtrails/widget';
 
 type AppProps = {
   walletEnabled: boolean;
@@ -44,6 +44,35 @@ type SupportedData = {
 type QuoteRequestState = {
   amountAtomic: string;
   inputKey: string;
+};
+
+type ExecuteResultState = {
+  originTxHash?: string | null;
+  originExplorerUrl?: string | null;
+  destinationTxHash?: string | null;
+  destinationExplorerUrl?: string | null;
+  totalCompletionSeconds?: number;
+};
+
+type DeliveryStopState = 'queued' | 'pending' | 'confirmed' | 'failed' | 'aborted';
+
+type DeliveryPhase =
+  | 'idle'
+  | 'starting'
+  | 'awaiting_signature'
+  | 'signature_confirmed'
+  | 'submitting_origin'
+  | 'routing'
+  | 'completed'
+  | 'failed';
+
+type DeliveryStop = {
+  id: string;
+  title: string;
+  detail: string;
+  state: DeliveryStopState;
+  transactionHash?: string;
+  explorerUrl?: string;
 };
 
 type IconOption = {
@@ -184,36 +213,14 @@ function toAtomicAmount(amount: number, decimals: number) {
   }
 }
 
-function persistTrailsOriginSelection(token: TrailsToken) {
-  if (typeof window === 'undefined') {
-    return;
+function toErrorMessage(error: unknown) {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
   }
-
-  const chainId = Number(token.chainId);
-  const decimals = Number(token.decimals);
-
-  if (!Number.isInteger(chainId) || chainId <= 0 || !Number.isInteger(decimals) || decimals < 0) {
-    return;
+  if (typeof error === 'string' && error.trim()) {
+    return error;
   }
-
-  const metadata = {
-    symbol: token.symbol,
-    name: token.name,
-    decimals,
-    contractAddress: token.contractAddress,
-    tokenId: token.tokenId,
-    chainId,
-    chainName: token.chainName,
-    imageUrl: token.imageUrl,
-    isCustomToken: token.isCustomToken,
-    isNativeToken: token.isNativeToken
-  };
-
-  try {
-    window.localStorage.setItem('trails_origin_selected_token', JSON.stringify(metadata));
-  } catch {
-    // Non-blocking: widget can still pick a default origin if storage fails.
-  }
+  return 'Could not execute this trail.';
 }
 
 function IconSelect({
@@ -367,7 +374,7 @@ function getSetupNotices(): SetupNotice[] {
     notices.push({
       id: 'missing-trails-api-key',
       tone: 'warn',
-      title: 'Trails modal is not set up yet.',
+      title: 'Trails quote API key is missing.',
       detail: 'Add VITE_TRAILS_API_KEY in your .env file.'
     });
   }
@@ -447,11 +454,13 @@ function Dashboard({
   const [lastResolvedQuote, setLastResolvedQuote] = useState<TrailsQuote | null>(null);
   const [hasPrimedQuoteFlow, setHasPrimedQuoteFlow] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [executeError, setExecuteError] = useState<string | null>(null);
+  const [executeResult, setExecuteResult] = useState<ExecuteResultState | null>(null);
+  const [isExecutingTrail, setIsExecutingTrail] = useState(false);
+  const [executionStates, setExecutionStates] = useState<TrailsTransactionState[]>([]);
+  const [deliveryPhase, setDeliveryPhase] = useState<DeliveryPhase>('idle');
   const [copyToast, setCopyToast] = useState<string | null>(null);
-  const [showTrailsWidget, setShowTrailsWidget] = useState(false);
-  const [openTrailsWidgetRequested, setOpenTrailsWidgetRequested] = useState(false);
   const [pendingQuoteVisualPayloadKey, setPendingQuoteVisualPayloadKey] = useState<string | null>(null);
-  const trailsWidgetRef = useRef<TrailsWidgetRef | null>(null);
   const lastQuoteTriggerAtRef = useRef(0);
   const autoQuoteTimerRef = useRef<number | null>(null);
   const lastInputChangedAtRef = useRef(0);
@@ -795,8 +804,67 @@ function Dashboard({
     }
   }, [draft.amount, hasSourceTokenMax, sourceTokenMaxBalance]);
 
+  const updateDeliveryPhaseFromStates = useCallback((states: TrailsTransactionState[]) => {
+    if (!states.length) {
+      return;
+    }
+
+    if (states.some((state) => state.state === 'failed' || state.state === 'aborted')) {
+      setDeliveryPhase('failed');
+      return;
+    }
+
+    const confirmedCount = states.filter((state) => state.state === 'confirmed').length;
+    const hasPending = states.some((state) => state.state === 'pending');
+
+    if (confirmedCount >= 2) {
+      setDeliveryPhase('routing');
+      return;
+    }
+
+    if (confirmedCount >= 1) {
+      setDeliveryPhase('submitting_origin');
+      return;
+    }
+
+    if (hasPending) {
+      setDeliveryPhase('submitting_origin');
+    }
+  }, []);
+
+  const checkoutOnHandlers = useMemo(
+    () => ({
+      triggerCheckoutStart: () => setDeliveryPhase('starting'),
+      triggerCheckoutSignatureRequest: () => setDeliveryPhase('awaiting_signature'),
+      triggerCheckoutApprovalRequest: () => setDeliveryPhase('awaiting_signature'),
+      triggerCheckoutSignatureConfirmed: () => setDeliveryPhase('signature_confirmed'),
+      triggerCheckoutApprovalConfirmed: () => setDeliveryPhase('signature_confirmed'),
+      triggerCheckoutSignatureRejected: (checkoutError: unknown) => {
+        setExecuteError(toErrorMessage(checkoutError));
+        setDeliveryPhase('failed');
+      },
+      triggerCheckoutApprovalRejected: (checkoutError: unknown) => {
+        setExecuteError(toErrorMessage(checkoutError));
+        setDeliveryPhase('failed');
+      },
+      triggerCheckoutStatusUpdate: (states: TrailsTransactionState[]) => {
+        setExecutionStates(states);
+        updateDeliveryPhaseFromStates(states);
+      },
+      triggerCheckoutComplete: (status: 'success' | 'fail') => {
+        setDeliveryPhase(status === 'success' ? 'completed' : 'failed');
+      },
+      triggerCheckoutError: (checkoutError: unknown) => {
+        setExecuteError(toErrorMessage(checkoutError));
+        setDeliveryPhase('failed');
+      }
+    }),
+    [updateDeliveryPhaseFromStates]
+  );
+
   const {
     quote: sdkQuote,
+    send: sendQuote,
     isLoadingQuote,
     quoteErrorPrettified
   } = useQuote({
@@ -808,7 +876,13 @@ function Dashboard({
     swapAmount: quoteRequest?.amountAtomic,
     tradeType: TradeType.EXACT_INPUT,
     toAddress: recipientIsValid ? recipientAddress : null,
+    onStatusUpdate: (states) => {
+      setExecutionStates(states);
+      updateDeliveryPhaseFromStates(states);
+    },
+    checkoutOnHandlers,
     slippageTolerance: String(draft.slippagePercent / 100),
+    fundMethod: 'wallet',
     apiKey: trailsApiKey || null
   });
 
@@ -847,6 +921,11 @@ function Dashboard({
     setQuoteRequest(null);
     quoteRequestRef.current = null;
     setLastResolvedQuote(null);
+    setExecuteResult(null);
+    setExecuteError(null);
+    setIsExecutingTrail(false);
+    setExecutionStates([]);
+    setDeliveryPhase('idle');
     setPendingQuoteVisualPayloadKey(null);
     pendingAutoQuotePayloadRef.current = null;
     pendingAutoQuoteStartedRef.current = false;
@@ -1063,6 +1142,10 @@ function Dashboard({
       pendingAutoQuoteStartedRef.current = false;
       pendingQuoteVisualSetAtRef.current = Date.now();
       setPendingQuoteVisualPayloadKey(payloadKey);
+      setExecuteResult(null);
+      setExecuteError(null);
+      setExecutionStates([]);
+      setDeliveryPhase('idle');
       setQuoteRequest(autoQuotePayload);
       quoteRequestRef.current = autoQuotePayload;
 
@@ -1080,7 +1163,7 @@ function Dashboard({
     };
   }, [autoQuotePayload, canAutoQuote, draftInputKey, sourceToken]);
 
-  const modalUnavailableReason = useMemo(() => {
+  const executeUnavailableReason = useMemo(() => {
     if (!walletEnabled) {
       return 'Set up Privy to continue.';
     }
@@ -1105,18 +1188,24 @@ function Dashboard({
       return 'Updating quote...';
     }
 
-    if (!trailsApiKey) {
-      return 'Add Trails API key to continue.';
+    if (!sendQuote) {
+      return 'Quote is not ready to execute.';
     }
 
-    return 'Trails modal unavailable.';
+    if (isExecutingTrail) {
+      return 'Executing trail...';
+    }
+
+    return null;
   }, [
     address,
     alternateRecipientIsValid,
     authenticated,
     destinationToken,
+    isExecutingTrail,
     isQuoteStale,
     quote,
+    sendQuote,
     sourceToken,
     useAlternateRecipient,
     walletClient,
@@ -1186,6 +1275,10 @@ function Dashboard({
     pendingAutoQuoteStartedRef.current = false;
     pendingQuoteVisualSetAtRef.current = Date.now();
     setPendingQuoteVisualPayloadKey(payloadKey);
+    setExecuteResult(null);
+    setExecuteError(null);
+    setExecutionStates([]);
+    setDeliveryPhase('idle');
     const nextRequest = { amountAtomic, inputKey: draftInputKey };
     setQuoteRequest(nextRequest);
     quoteRequestRef.current = nextRequest;
@@ -1200,7 +1293,7 @@ function Dashboard({
   );
 
   const quoteHasAmount = Number(quoteToAmount) > 0;
-  const canOpenTrailsModal =
+  const canExecuteTrail =
     walletEnabled &&
     authenticated &&
     isConnected &&
@@ -1209,7 +1302,9 @@ function Dashboard({
     Boolean(destinationToken) &&
     Boolean(quote) &&
     !isQuoteStale &&
-    quoteHasAmount;
+    quoteHasAmount &&
+    Boolean(sendQuote) &&
+    !isExecutingTrail;
 
   const routeProviderNames = useMemo(() => {
     if (!quote?.routeProviders || quote.routeProviders.length === 0) {
@@ -1227,73 +1322,175 @@ function Dashboard({
     return names.length > 0 ? names.join(', ') : 'Auto';
   }, [quote?.routeProviders]);
 
-  useEffect(() => {
-    if (canOpenTrailsModal) {
+  const isCrossChainRoute = Boolean(
+    quote && quote.originChain.id !== quote.destinationChain.id
+  );
+
+  const phaseProgressIndex = useMemo(() => {
+    switch (deliveryPhase) {
+      case 'starting':
+      case 'awaiting_signature':
+        return 0;
+      case 'signature_confirmed':
+      case 'submitting_origin':
+        return 1;
+      case 'routing':
+        return isCrossChainRoute ? 2 : 1;
+      case 'completed':
+        return isCrossChainRoute ? 3 : 2;
+      case 'failed':
+        return isCrossChainRoute ? 2 : 1;
+      case 'idle':
+      default:
+        return -1;
+    }
+  }, [deliveryPhase, isCrossChainRoute]);
+
+  const executionStops = useMemo<DeliveryStop[]>(() => {
+    if (
+      !quote ||
+      (deliveryPhase === 'idle' && !isExecutingTrail && !executeResult && executionStates.length === 0)
+    ) {
+      return [];
+    }
+
+    const firstState = executionStates[0];
+    const lastState = executionStates[executionStates.length - 1];
+    const fallbackDestinationState = executionStates.length > 1 ? lastState : undefined;
+
+    const originTxHash = executeResult?.originTxHash ?? firstState?.transactionHash ?? undefined;
+    const originExplorerUrl = executeResult?.originExplorerUrl ?? firstState?.explorerUrl ?? undefined;
+    const destinationTxHash =
+      executeResult?.destinationTxHash ?? fallbackDestinationState?.transactionHash ?? undefined;
+    const destinationExplorerUrl =
+      executeResult?.destinationExplorerUrl ?? fallbackDestinationState?.explorerUrl ?? undefined;
+
+    const activeIndex = deliveryPhase === 'failed' ? Math.max(phaseProgressIndex, 1) : phaseProgressIndex;
+
+    const stops: Omit<DeliveryStop, 'state'>[] = [
+      {
+        id: 'delivery-signature',
+        title: 'Authorize pickup',
+        detail: 'Confirm in your embedded wallet.'
+      },
+      {
+        id: 'delivery-origin',
+        title: 'Leave origin',
+        detail: `${quote.originToken.symbol} on ${quote.originChain.name}.`,
+        transactionHash: originTxHash,
+        explorerUrl: originExplorerUrl
+      },
+      {
+        id: 'delivery-destination',
+        title: 'Delivered',
+        detail: `${quote.destinationToken.symbol} on ${quote.destinationChain.name}.`,
+        transactionHash: destinationTxHash,
+        explorerUrl: destinationExplorerUrl
+      }
+    ];
+
+    if (isCrossChainRoute) {
+      stops.splice(2, 0, {
+        id: 'delivery-route',
+        title: 'Cross-chain route',
+        detail: `${quote.originChain.name} to ${quote.destinationChain.name}.`
+      });
+    }
+
+    return stops.map((stop, index) => {
+      let state: DeliveryStopState = 'queued';
+      if (deliveryPhase === 'completed' || index < activeIndex) {
+        state = 'confirmed';
+      } else if (index === activeIndex) {
+        state = deliveryPhase === 'failed' ? 'failed' : 'pending';
+      }
+
+      return { ...stop, state };
+    });
+  }, [deliveryPhase, executeResult, executionStates, isCrossChainRoute, isExecutingTrail, phaseProgressIndex, quote]);
+
+  const activeDeliveryIndex = useMemo(() => {
+    if (executionStops.length === 0) {
+      return 0;
+    }
+
+    const failedIndex = executionStops.findIndex((stop) => stop.state === 'failed' || stop.state === 'aborted');
+    if (failedIndex >= 0) {
+      return failedIndex;
+    }
+
+    const pendingIndex = executionStops.findIndex((stop) => stop.state === 'pending');
+    if (pendingIndex >= 0) {
+      return pendingIndex;
+    }
+
+    return executionStops.length - 1;
+  }, [executionStops]);
+
+  const deliveryProgressPercent = useMemo(() => {
+    if (executionStops.length === 0) {
+      return 0;
+    }
+    if (executionStops.length === 1) {
+      return 100;
+    }
+    return (activeDeliveryIndex / (executionStops.length - 1)) * 100;
+  }, [activeDeliveryIndex, executionStops.length]);
+
+  const deliveryStatusText = useMemo(() => {
+    switch (deliveryPhase) {
+      case 'starting':
+        return 'Starting execution';
+      case 'awaiting_signature':
+        return 'Waiting for wallet signature';
+      case 'signature_confirmed':
+        return 'Signature received';
+      case 'submitting_origin':
+        return 'Submitting origin transaction';
+      case 'routing':
+        return 'In transit';
+      case 'completed':
+        return 'Delivered';
+      case 'failed':
+        return 'Delivery interrupted';
+      case 'idle':
+      default:
+        return 'Preparing route';
+    }
+  }, [deliveryPhase]);
+
+  const handleExecuteTrail = async () => {
+    if (!canExecuteTrail || !sendQuote) {
       return;
     }
-    if (showTrailsWidget || openTrailsWidgetRequested) {
-      setShowTrailsWidget(false);
-      setOpenTrailsWidgetRequested(false);
-    }
-  }, [canOpenTrailsModal, openTrailsWidgetRequested, showTrailsWidget]);
 
-  useEffect(() => {
-    if (!showTrailsWidget || !openTrailsWidgetRequested) {
-      return;
-    }
+    setExecuteError(null);
+    setExecutionStates([]);
+    setDeliveryPhase('starting');
+    setIsExecutingTrail(true);
 
-    let attempts = 0;
-    let timerId: number | null = null;
-    const maxAttempts = 24;
-
-    const tryOpen = () => {
-      const controller = trailsWidgetRef.current;
-      attempts += 1;
-
-      if (!controller) {
-        if (attempts >= maxAttempts) {
-          setOpenTrailsWidgetRequested(false);
-          return;
-        }
-        timerId = window.setTimeout(tryOpen, 80);
+    try {
+      const result = await sendQuote();
+      if (!result) {
+        setExecuteError('No execution result returned.');
+        setDeliveryPhase('failed');
         return;
       }
 
-      if (controller.isModalOpen) {
-        setOpenTrailsWidgetRequested(false);
-        return;
-      }
-
-      controller.openModal();
-
-      if (attempts >= maxAttempts) {
-        setOpenTrailsWidgetRequested(false);
-        return;
-      }
-
-      timerId = window.setTimeout(tryOpen, 80);
-    };
-
-    timerId = window.setTimeout(tryOpen, 0);
-
-    return () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, [openTrailsWidgetRequested, showTrailsWidget]);
-
-  const handleLaunchTrails = () => {
-    if (!canOpenTrailsModal) {
-      return;
+      setExecuteResult({
+        originTxHash: result.originTransaction?.transactionHash ?? null,
+        originExplorerUrl: result.originTransaction?.explorerUrl ?? null,
+        destinationTxHash: result.destinationTransaction?.transactionHash ?? null,
+        destinationExplorerUrl: result.destinationTransaction?.explorerUrl ?? null,
+        totalCompletionSeconds: result.totalCompletionSeconds
+      });
+      setDeliveryPhase('completed');
+    } catch (executeUnknownError) {
+      setExecuteError(toErrorMessage(executeUnknownError));
+      setDeliveryPhase('failed');
+    } finally {
+      setIsExecutingTrail(false);
     }
-
-    if (sourceToken?.contractAddress) {
-      persistTrailsOriginSelection(sourceToken);
-    }
-
-    setShowTrailsWidget(true);
-    setOpenTrailsWidgetRequested(true);
   };
 
   return (
@@ -1600,41 +1797,98 @@ function Dashboard({
             )}
 
             <div className="checkout-row">
-              {canOpenTrailsModal && destinationToken ? (
-                showTrailsWidget ? (
-                  <TrailsWidget
-                    ref={trailsWidgetRef}
-                    apiKey={trailsApiKey}
-                    mode="pay"
-                    theme="light"
-                    appName="Trails x Privy Embedded"
-                    buttonText="Continue in Trails"
-                    toAddress={recipientAddress}
-                    toAmount={quoteToAmount}
-                    toChainId={draft.toChain}
-                    toToken={destinationToken.contractAddress}
-                    slippageTolerance={String(draft.slippagePercent / 100)}
-                    onOpen={() => {
-                      setOpenTrailsWidgetRequested(false);
-                    }}
-                    customCss={`
-                      --trails-font-family: "Manrope", "Avenir Next", sans-serif;
-                      --trails-border-radius-button: 10px;
-                      --trails-primary: #3f5e8c;
-                      --trails-primary-hover: #344f77;
-                      --trails-text-inverse: #ffffff;
-                      --trails-focus-ring: rgba(63,94,140,.28);
-                    `}
+              {quote ? (
+                <>
+                  <button
+                    type="button"
+                    className="cta cta-secondary"
+                    onClick={handleExecuteTrail}
+                    disabled={!canExecuteTrail}
                   >
-                    <span className="widget-hidden-trigger" aria-hidden="true" />
-                  </TrailsWidget>
-                ) : (
-                  <button type="button" className="cta cta-secondary" onClick={handleLaunchTrails}>
-                    Continue in Trails
+                    {isExecutingTrail ? 'Executing...' : 'Execute Trail'}
                   </button>
-                )
-              ) : quote ? (
-                <p className="checkout-note">{modalUnavailableReason}</p>
+                  {executeUnavailableReason ? (
+                    <p className="checkout-note">{executeUnavailableReason}</p>
+                  ) : null}
+                  {executionStops.length > 0 ? (
+                    <section className="delivery-widget" role="status" aria-live="polite">
+                      <header className="delivery-widget-header">
+                        <p className="delivery-widget-title">Execution progress</p>
+                        <p className="delivery-widget-status">{deliveryStatusText}</p>
+                      </header>
+                      <div className="delivery-track" aria-hidden="true">
+                        <div className="delivery-track-base" />
+                        <div
+                          className="delivery-track-progress"
+                          style={{ width: `${deliveryProgressPercent}%` }}
+                        />
+                        <span
+                          className={`delivery-package${isExecutingTrail ? ' delivery-package-moving' : ''}`}
+                          style={{ left: `${deliveryProgressPercent}%` }}
+                        >
+                          ■
+                        </span>
+                      </div>
+                      <ol className="delivery-stop-list">
+                        {executionStops.map((stop, index) => (
+                          <li
+                            key={stop.id}
+                            className={`delivery-stop delivery-stop-${stop.state}${
+                              index === activeDeliveryIndex ? ' delivery-stop-active' : ''
+                            }`}
+                          >
+                            <span className="delivery-stop-dot" aria-hidden="true" />
+                            <div className="delivery-stop-copy">
+                              <p className="delivery-stop-title">{stop.title}</p>
+                              <p className="delivery-stop-detail">{stop.detail}</p>
+                              {stop.transactionHash ? (
+                                stop.explorerUrl ? (
+                                  <a href={stop.explorerUrl} target="_blank" rel="noreferrer">
+                                    {truncateAddress(stop.transactionHash)}
+                                  </a>
+                                ) : (
+                                  <p className="delivery-stop-hash">{truncateAddress(stop.transactionHash)}</p>
+                                )
+                              ) : null}
+                            </div>
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  ) : null}
+                  {executeError ? (
+                    <p className="error">{executeError}</p>
+                  ) : null}
+                  {executeResult ? (
+                    <div className="execute-result" role="status" aria-live="polite">
+                      <p className="execute-result-title">Execution submitted.</p>
+                      {executeResult.originTxHash ? (
+                        <p>
+                          Origin:{' '}
+                          {executeResult.originExplorerUrl ? (
+                            <a href={executeResult.originExplorerUrl} target="_blank" rel="noreferrer">
+                              {truncateAddress(executeResult.originTxHash)}
+                            </a>
+                          ) : (
+                            truncateAddress(executeResult.originTxHash)
+                          )}
+                        </p>
+                      ) : null}
+                      {executeResult.destinationTxHash ? (
+                        <p>
+                          Destination:{' '}
+                          {executeResult.destinationExplorerUrl ? (
+                            <a href={executeResult.destinationExplorerUrl} target="_blank" rel="noreferrer">
+                              {truncateAddress(executeResult.destinationTxHash)}
+                            </a>
+                          ) : (
+                            truncateAddress(executeResult.destinationTxHash)
+                          )}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
               ) : null}
             </div>
           </article>

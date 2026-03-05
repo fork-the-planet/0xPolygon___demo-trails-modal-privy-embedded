@@ -6,18 +6,15 @@ async function expectAppHeading(page: Page) {
   });
 }
 
-test('renders sleek landing and gets a trail quote (desktop)', async ({ page }) => {
+test('renders sleek landing in locked pre-connect state (desktop)', async ({ page }) => {
   await page.goto('/', { waitUntil: 'networkidle' });
 
   await expectAppHeading(page);
   await expect(page.getByText('Embedded wallet could not start.')).toHaveCount(0);
   await expect(page.getByText('Privy failed to initialize.')).toHaveCount(0);
-
-  await page.getByLabel('Amount').fill('150');
-  await page.getByRole('button', { name: 'Get Quote' }).click();
-
-  await expect(page.getByText('Waiting for you to request a quote.')).toBeVisible();
-  await expect(page.getByText('Connect wallet to get a quote.')).toBeVisible();
+  await expect(page.getByLabel('Amount')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Get Quote' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Connect with Privy' })).toBeVisible();
 
   await page.screenshot({ path: 'test-results/trails-desktop.png', fullPage: true });
 });
@@ -29,9 +26,10 @@ test('renders cleanly on mobile', async ({ page }) => {
   await expectAppHeading(page);
   await expect(page.getByText('Embedded wallet could not start.')).toHaveCount(0);
   await expect(page.getByText('Privy failed to initialize.')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Get Quote' }).click();
-  await expect(page.getByText('Waiting for you to request a quote.')).toBeVisible();
-  await expect(page.getByText('Connect wallet to get a quote.')).toBeVisible();
+  await expect(page.getByText('Connect wallet to continue.')).toBeVisible();
+  await expect(page.getByLabel('Amount')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Get Quote' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Connect with Privy' })).toBeVisible();
 
   await page.screenshot({ path: 'test-results/trails-mobile.png', fullPage: true });
 });
@@ -40,7 +38,7 @@ test('opens Privy auth UI from Connect action', async ({ page }) => {
   await page.goto('/', { waitUntil: 'networkidle' });
 
   await expectAppHeading(page);
-  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByRole('button', { name: 'Connect with Privy' }).click();
 
   await expect
     .poll(async () => {
