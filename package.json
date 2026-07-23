@@ -28,16 +28,16 @@
     "wagmi": "2.19.0"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.25.6",
+    "@cloudflare/vite-plugin": "1.47.0",
     "@cloudflare/workers-types": "^4",
     "@playwright/test": "1.54.1",
     "@types/node": "22.7.4",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",
-    "@vitejs/plugin-react": "5.0.2",
+    "@vitejs/plugin-react": "5.2.0",
     "typescript": "5.9.3",
-    "vite": "6.1.0",
-    "vitest": "3.2.4",
-    "wrangler": "3.78.12"
+    "vite": "8.1.5",
+    "vitest": "4.1.10",
+    "wrangler": "4.114.0"
   }
 }
